@@ -26,6 +26,15 @@ import type { BlobStore, ServerConfig, Sql } from './storage';
 
 const TOKEN_EXPIRATION_NEVER = -1;
 const SYNC_FORMAT_VERSION = 2;
+// Matches the client's Timestamp maxDrift; later messages break sync on other devices.
+const MAX_FUTURE_DRIFT_MS = 5 * 60 * 1000;
+
+// Same as getTimestampError() in upstream sync-simple.js.
+function timestampError(timestamp: Timestamp | null): string | null {
+  if (!timestamp) return 'invalid-timestamp';
+  if (timestamp.millis() - Date.now() > MAX_FUTURE_DRIFT_MS) return 'clock-drift';
+  return null;
+}
 const ID_REGEX = /^[a-zA-Z0-9_-]+$/;
 const OK_RESPONSE = { status: 'ok' };
 
@@ -947,51 +956,63 @@ export class ActualServer {
 
     const group = file.group_id;
 
-    const { trie, newMessages } = this.sql.transaction(() => {
-      const newMessages = this.sql.all<{
-        timestamp: string;
-        is_encrypted: number;
-        content: ArrayBuffer;
-      }>(
-        `SELECT timestamp, is_encrypted, content FROM messages_binary
-          WHERE group_id = ? AND timestamp > ?
-          ORDER BY timestamp`,
-        group,
-        since,
-      );
-
-      const stored = this.sql.first<{ merkle: string }>(
-        'SELECT merkle FROM messages_merkles WHERE group_id = ?',
-        group,
-      );
-      let trie = stored ? JSON.parse(stored.merkle) : {};
-
-      for (const msg of messages) {
-        const exists = this.sql.first(
-          'SELECT 1 AS found FROM messages_binary WHERE group_id = ? AND timestamp = ?',
+    let result;
+    try {
+      result = this.sql.transaction(() => {
+        const newMessages = this.sql.all<{
+          timestamp: string;
+          is_encrypted: number;
+          content: ArrayBuffer;
+        }>(
+          `SELECT timestamp, is_encrypted, content FROM messages_binary
+            WHERE group_id = ? AND timestamp > ?
+            ORDER BY timestamp`,
           group,
-          msg.timestamp,
+          since,
         );
-        if (exists) continue;
+
+        const stored = this.sql.first<{ merkle: string }>(
+          'SELECT merkle FROM messages_merkles WHERE group_id = ?',
+          group,
+        );
+        let trie = stored ? JSON.parse(stored.merkle) : {};
+
+        for (const msg of messages) {
+          const exists = this.sql.first(
+            'SELECT 1 AS found FROM messages_binary WHERE group_id = ? AND timestamp = ?',
+            group,
+            msg.timestamp,
+          );
+          if (exists) continue;
+          this.sql.run(
+            'INSERT INTO messages_binary (group_id, timestamp, is_encrypted, content) VALUES (?, ?, ?, ?)',
+            group,
+            msg.timestamp,
+            msg.isEncrypted ? 1 : 0,
+            msg.content.slice().buffer,
+          );
+          const timestamp = Timestamp.parse(msg.timestamp);
+          const error = timestampError(timestamp);
+          // Throwing rolls back the transaction, as upstream does.
+          if (error) throw Object.assign(new Error(error), { rejectedReason: error });
+          trie = merkle.insert(trie, timestamp!);
+        }
+
+        trie = merkle.prune(trie);
         this.sql.run(
-          'INSERT INTO messages_binary (group_id, timestamp, is_encrypted, content) VALUES (?, ?, ?, ?)',
+          'INSERT INTO messages_merkles (group_id, merkle) VALUES (?, ?) ON CONFLICT (group_id) DO UPDATE SET merkle = excluded.merkle',
           group,
-          msg.timestamp,
-          msg.isEncrypted ? 1 : 0,
-          msg.content.slice().buffer,
+          JSON.stringify(trie),
         );
-        trie = merkle.insert(trie, Timestamp.parse(msg.timestamp)!);
-      }
 
-      trie = merkle.prune(trie);
-      this.sql.run(
-        'INSERT INTO messages_merkles (group_id, merkle) VALUES (?, ?) ON CONFLICT (group_id) DO UPDATE SET merkle = excluded.merkle',
-        group,
-        JSON.stringify(trie),
-      );
-
-      return { trie, newMessages };
-    });
+        return { trie, newMessages };
+      });
+    } catch (e) {
+      const reason = (e as { rejectedReason?: string } | null)?.rejectedReason;
+      if (reason) return text(reason, 400);
+      throw e;
+    }
+    const { trie, newMessages } = result;
 
     const responsePb = create(SyncResponseSchema, {
       merkle: JSON.stringify(trie),

@@ -301,6 +301,30 @@ test('two devices exchange changes and agree on the merkle trie', async () => {
   assert.deepEqual(decodedLater.messages.map(m => m.timestamp), [fromB[0].timestamp]);
 });
 
+test('sync rejects future and invalid timestamps and stores nothing', async () => {
+  const { call, token } = await setup();
+  const fileId = crypto.randomUUID();
+  const { groupId } = await (await upload(call, token, fileId, new Uint8Array([1]))).json();
+  const since = Timestamp.since(new Date(0).toISOString());
+  const ok = makeMessage(Date.now(), '000000000000000a', 'ok');
+
+  // A valid message in the same batch is rolled back with the bad one.
+  const drift = makeMessage(Date.now() + 10 * 60 * 1000, '000000000000000a', 'future');
+  const resDrift = await sync(call, token, { fileId, groupId, since, messages: [ok, drift] });
+  assert.equal(resDrift.status, 400);
+  assert.equal(await resDrift.text(), 'clock-drift');
+
+  const bad = { ...ok, timestamp: 'not-a-timestamp' };
+  const resBad = await sync(call, token, { fileId, groupId, since, messages: [bad] });
+  assert.equal(resBad.status, 400);
+  assert.equal(await resBad.text(), 'invalid-timestamp');
+
+  const after = await sync(call, token, { fileId, groupId, since, messages: [] });
+  const decoded = fromBinary(SyncResponseSchema, new Uint8Array(await after.arrayBuffer()));
+  assert.equal(decoded.messages.length, 0);
+  assert.deepEqual(JSON.parse(decoded.merkle), {});
+});
+
 test('sync validation errors match the original server', async () => {
   const { call, token } = await setup();
   const fileId = crypto.randomUUID();
