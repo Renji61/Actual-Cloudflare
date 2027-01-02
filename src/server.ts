@@ -428,6 +428,8 @@ export class ActualServer {
             bootstrapped: !this.needsBootstrap(),
             loginMethod: methods.length === 1 ? methods[0].method : 'password',
             availableLoginMethods: methods,
+            // No OpenID here, so there are never named users: only the password counts.
+            firstOpenIdLoginNeedsPassword: methods.some(m => m.method === 'password'),
             multiuser: false,
           },
         });
@@ -514,6 +516,8 @@ export class ActualServer {
             userId: session.user_id,
             displayName: user.display_name,
             loginMethod: session.auth_method,
+            // Only PBKDF2 hashes are ever stored here, so there is no legacy hash to replace.
+            passwordNeedsUpgrade: false,
             prefs,
           },
         });
@@ -865,6 +869,18 @@ export class ActualServer {
     const currentFile = this.getFile(fileId);
     if (currentFile) this.requireFileOwner(currentFile, userId);
 
+    // Like hasCaseVariant() in the original server, deleted files count too.
+    if (
+      !currentFile &&
+      this.sql.first(
+        'SELECT 1 AS found FROM files WHERE id = ? COLLATE NOCASE AND id <> ?',
+        fileId,
+        fileId,
+      )
+    ) {
+      return text('fileId conflicts with an existing file', 400);
+    }
+
     if (currentFile) {
       // Same checks as validateUploadedFile() in the original server.
       if (groupId !== currentFile.group_id) return text('file-has-reset', 400);
@@ -940,6 +956,10 @@ export class ActualServer {
         422,
       );
     }
+
+    // A budget that was never uploaded syncs without a file id; the web app offers
+    // to register it when it gets this answer.
+    if (!fileId) return text('file-not-found', 400);
 
     const file = this.findFile(fileId, 'file-not-found');
     this.requireFileOwner(file, userId);
