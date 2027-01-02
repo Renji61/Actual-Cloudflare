@@ -181,12 +181,12 @@ git clone https://github.com/actualbudget/actual.git
 cd actual
 git diff vOLD vNEW -- \
   packages/sync-server/src/app-sync.ts \
-  packages/sync-server/src/app-sync/validation.js \
+  packages/sync-server/src/app-sync/validation.ts \
   packages/sync-server/src/app-sync/services/files-service.ts \
-  packages/sync-server/src/sync-simple.js \
-  packages/sync-server/src/app-account.js \
+  packages/sync-server/src/sync-simple.ts \
+  packages/sync-server/src/app-account.ts \
   packages/sync-server/src/account-db.js \
-  packages/sync-server/src/accounts/password.js \
+  packages/sync-server/src/accounts/password.ts \
   packages/sync-server/src/util/validate-user.ts \
   packages/crdt/src
 ```

@@ -73,7 +73,13 @@ test('fresh server reports it needs a password', async () => {
   const res = await call('GET', '/account/needs-bootstrap');
   assert.deepEqual(await res.json(), {
     status: 'ok',
-    data: { bootstrapped: false, loginMethod: 'password', availableLoginMethods: [], multiuser: false },
+    data: {
+      bootstrapped: false,
+      loginMethod: 'password',
+      availableLoginMethods: [],
+      firstOpenIdLoginNeedsPassword: false,
+      multiuser: false,
+    },
   });
 });
 
@@ -84,6 +90,7 @@ test('bootstrap, login, validate and logout', async () => {
   const bootData = (await boot.json()).data;
   assert.equal(bootData.bootstrapped, true);
   assert.equal(bootData.loginMethod, 'password');
+  assert.equal(bootData.firstOpenIdLoginNeedsPassword, true);
 
   const again = await call('POST', '/account/bootstrap', { json: { password: 'x' } });
   assert.equal(again.status, 400);
@@ -105,6 +112,7 @@ test('bootstrap, login, validate and logout', async () => {
   assert.equal(v.data.validated, true);
   assert.equal(v.data.permission, 'ADMIN');
   assert.equal(v.data.loginMethod, 'password');
+  assert.equal(v.data.passwordNeedsUpgrade, false);
 
   await call('POST', '/account/logout', { json: { token: loginToken } });
   const after = await call('GET', '/account/validate', {
@@ -247,6 +255,24 @@ test('upload, list, info, download, rename and delete a budget', async () => {
   assert.deepEqual(await missing.json(), { status: 'error', reason: 'file-not-found' });
 });
 
+test('upload refuses a new file id that differs from an existing one only by case', async () => {
+  const { call, token, blobs } = await setup();
+  const headers = { 'x-actual-token': token };
+  assert.equal((await upload(call, token, 'budget-a', new Uint8Array([1]))).status, 200);
+
+  const refused = async () => {
+    const res = await upload(call, token, 'Budget-A', new Uint8Array([2]));
+    assert.equal(res.status, 400);
+    assert.equal(await res.text(), 'fileId conflicts with an existing file');
+    assert.ok(!blobs.files.has(blobKey('Budget-A')));
+  };
+  await refused();
+  // A deleted file still holds its id, and can itself be uploaded again.
+  await call('POST', '/sync/delete-user-file', { json: { fileId: 'budget-a' }, headers });
+  await refused();
+  assert.equal((await upload(call, token, 'budget-a', new Uint8Array([3]))).status, 200);
+});
+
 test('two devices exchange changes and agree on the merkle trie', async () => {
   const { call, token } = await setup();
   const fileId = crypto.randomUUID();
@@ -341,6 +367,14 @@ test('sync validation errors match the original server', async () => {
   const unknown = await sync(call, token, { fileId: 'does-not-exist', groupId, since, messages: [] });
   assert.equal(unknown.status, 400);
   assert.equal(await unknown.text(), 'file-not-found');
+
+  const noFileId = await sync(call, token, { fileId: '', groupId, since, messages: [] });
+  assert.equal(noFileId.status, 400);
+  assert.equal(await noFileId.text(), 'file-not-found');
+
+  const malformed = await sync(call, token, { fileId: '../x', groupId, since, messages: [] });
+  assert.equal(malformed.status, 400);
+  assert.equal(await malformed.text(), 'invalid fileId');
 
   const oldFormat = crypto.randomUUID();
   await upload(call, token, oldFormat, new Uint8Array([1]), { 'x-actual-format': '1' });
